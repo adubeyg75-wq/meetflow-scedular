@@ -1,0 +1,324 @@
+// meetflow-scedular — Prisma schema (Phase 1 proposal)
+// PostgreSQL. All timestamps stored in UTC.
+// Review this schema before any migration is run.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  OWNER
+  MEMBER
+}
+
+enum AvailabilityKind {
+  WEEKLY
+  DATE_OVERRIDE
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  RESCHEDULED
+}
+
+enum MessageKind {
+  CONFIRMATION
+  REMINDER_24H
+  REMINDER_1H
+  REMINDER_10M
+}
+
+enum MessageStatus {
+  PENDING
+  PROCESSING
+  SENT
+  FAILED
+  SKIPPED
+  CANCELLED
+}
+
+enum KnowledgeSourceType {
+  WEBSITE_OVERVIEW
+  FAQ
+  EVENT_CONTEXT
+  CUSTOM_RULE
+}
+
+enum ChatDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum ChatMatchStage {
+  CUSTOM_RULE
+  INTENT
+  RETRIEVAL
+  FALLBACK
+}
+
+model Workspace {
+  id                    String            @id @default(cuid())
+  name                  String
+  slug                  String            @unique
+  timezone              String            @default("Asia/Kolkata")
+  /// Workspace-level theme tokens (validated by shared Zod theme schema).
+  theme                 Json?
+  /// Optional per-workspace override of the code-default chatbot confidence threshold.
+  chatbotMinConfidence  Float?
+  createdAt             DateTime          @default(now())
+  updatedAt             DateTime          @updatedAt
+
+  users                 User[]
+  eventTypes            EventType[]
+  bookings              Booking[]
+  knowledgeSources      KnowledgeSource[]
+  chatThreads           ChatThread[]
+}
+
+model User {
+  id            String             @id @default(cuid())
+  workspaceId   String
+  name          String
+  email         String             @unique
+  /// bcryptjs hash.
+  passwordHash  String
+  role          Role               @default(MEMBER)
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  workspace     Workspace          @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  eventTypes    EventType[]        @relation("EventTypeOwner")
+  availability  AvailabilityRule[] @relation("UserAvailability")
+  hostBookings  Booking[]          @relation("BookingHost")
+  sessions      Session[]
+
+  @@index([workspaceId])
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  /// SHA-256 hash of the random session cookie token; the raw token is never stored.
+  tokenHash String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+}
+
+model EventType {
+  id                  String             @id @default(cuid())
+  workspaceId         String
+  ownerId             String
+  title               String
+  /// Unique per workspace (see @@unique below).
+  slug                String
+  description         String?
+  durationMinutes     Int
+  bufferBeforeMinutes Int                @default(0)
+  bufferAfterMinutes  Int                @default(0)
+  minNoticeMinutes    Int                @default(0)
+  /// Optional absolute booking window start (UTC date-time).
+  dateRangeStart      DateTime?
+  /// Optional absolute booking window end (UTC date-time).
+  dateRangeEnd        DateTime?
+  /// Alternative to absolute end: rolling window in days ahead from "now".
+  rollingDaysAhead    Int?
+  /// Zoom/call context: { about, agenda, prepChecklist, documentsToBring }.
+  zoomContext         Json?
+  /// Per-event theme override (validated by shared Zod theme schema).
+  theme               Json?
+  isActive            Boolean            @default(true)
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  workspace           Workspace          @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  owner               User               @relation("EventTypeOwner", fields: [ownerId], references: [id], onDelete: Restrict)
+  availabilityRules   AvailabilityRule[] @relation("EventTypeAvailability")
+  bookings            Booking[]
+  knowledgeSources    KnowledgeSource[]
+
+  @@unique([workspaceId, slug])
+  @@index([workspaceId])
+  @@index([ownerId])
+}
+
+model AvailabilityRule {
+  id           String           @id @default(cuid())
+  /// Set when this rule belongs to a specific user/host.
+  userId       String?
+  /// Set when this rule belongs to a specific event type.
+  eventTypeId  String?
+  kind         AvailabilityKind
+  /// 0 = Sunday ... 6 = Saturday. Required for WEEKLY rules.
+  dayOfWeek    Int?
+  /// Minutes from midnight (0-1439) in the rule timezone. Required for WEEKLY rules.
+  startMinute  Int?
+  /// Minutes from midnight (1-1440) in the rule timezone. Required for WEEKLY rules.
+  endMinute    Int?
+  /// Calendar date for DATE_OVERRIDE rules (date-only semantics; stored as UTC midnight).
+  date         DateTime?        @db.Date
+  /// When true, this override marks the date/window as unavailable.
+  isUnavailable Boolean         @default(false)
+  /// IANA timezone for interpreting dayOfWeek/startMinute/endMinute.
+  timezone     String           @default("Asia/Kolkata")
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  user         User?            @relation("UserAvailability", fields: [userId], references: [id], onDelete: Cascade)
+  eventType    EventType?       @relation("EventTypeAvailability", fields: [eventTypeId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([eventTypeId])
+  @@index([userId, kind, dayOfWeek])
+  @@index([eventTypeId, kind, dayOfWeek])
+  @@index([date])
+}
+
+model Booking {
+  id              String          @id @default(cuid())
+  workspaceId     String
+  eventTypeId     String
+  hostId          String
+  inviteeName     String
+  inviteeEmail    String
+  /// E.164 phone number (e.g. +919876543210). Stored normalized; never logged in full.
+  inviteeWhatsapp String
+  /// Explicit, unticked-by-default opt-in captured at booking time.
+  whatsappOptIn   Boolean         @default(false)
+  whatsappOptInAt DateTime?
+  /// Invitee-selected IANA timezone; used for display and chatbot time formatting.
+  inviteeTimezone String
+  startUtc        DateTime
+  endUtc          DateTime
+  status          BookingStatus   @default(PENDING)
+  zoomMeetingId   String?
+  /// Join URL shown to invitee. Never log.
+  zoomJoinUrl     String?
+  /// Host/start URL. NEVER shown to invitee. Never log.
+  zoomStartUrl    String?
+  /// Long, random, unguessable token generated with Node's crypto for /manage/[manageToken].
+  manageToken     String          @unique
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  workspace       Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  eventType       EventType       @relation(fields: [eventTypeId], references: [id], onDelete: Restrict)
+  host            User            @relation("BookingHost", fields: [hostId], references: [id], onDelete: Restrict)
+  scheduledMessages ScheduledMessage[]
+  chatThreads     ChatThread[]
+
+  // Conflict checks: query CONFIRMED bookings for host overlapping a time range.
+  @@index([hostId, startUtc, endUtc])
+  @@index([workspaceId, startUtc])
+  @@index([workspaceId, inviteeWhatsapp, startUtc])
+  @@index([eventTypeId, startUtc])
+  @@index([status, startUtc])
+}
+
+model ScheduledMessage {
+  id                String        @id @default(cuid())
+  bookingId         String
+  kind              MessageKind
+  sendAtUtc         DateTime
+  status            MessageStatus @default(PENDING)
+  /// Unique idempotency key, e.g. `${bookingId}:${kind}`.
+  idempotencyKey    String        @unique
+  attempts          Int           @default(0)
+  nextAttemptAt     DateTime?
+  lastError         String?
+  providerMessageId String?
+  /// Set when a dispatcher worker claims the row; used with atomic claim query.
+  lockedAt          DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  booking           Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@index([bookingId, kind])
+  @@index([status, sendAtUtc])
+  @@index([status, nextAttemptAt])
+}
+
+model KnowledgeSource {
+  id               String              @id @default(cuid())
+  workspaceId      String
+  /// Null = workspace-wide; set = scoped to a specific event type.
+  eventTypeId      String?
+  type             KnowledgeSourceType
+  title            String
+  content          String
+  /// Trigger phrases/keywords. Required and non-empty for CUSTOM_RULE; empty for others.
+  triggerKeywords  String[]            @default([])
+  /// Reply template for CUSTOM_RULE. May contain {{inviteeName}}, {{eventTitle}},
+  /// {{meetingTime}}, {{zoomJoinUrl}}, {{zoomContext}}. Null for non-rule entries.
+  responseTemplate String?
+  /// Lower number = higher priority for CUSTOM_RULE matching.
+  priority         Int                 @default(100)
+  isActive         Boolean             @default(true)
+  /// PostgreSQL full-text search vector (generated/maintained by migration SQL).
+  /// Kept as Unsupported so Prisma schema stays explicit; migration adds the
+  /// generated column + GIN index. Not selected by default in app queries.
+  searchable       Unsupported("tsvector")?
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+
+  workspace        Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  eventType        EventType?          @relation(fields: [eventTypeId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, type, isActive])
+  @@index([workspaceId, eventTypeId, isActive])
+  @@index([workspaceId, priority])
+}
+
+model ChatThread {
+  id              String        @id @default(cuid())
+  workspaceId     String
+  /// Sender WhatsApp number in E.164. Never log in full.
+  waNumber        String
+  /// Latest matched booking context (nullable).
+  bookingId       String?
+  needsHumanReply Boolean       @default(false)
+  /// Last inbound message time; used for 24-hour customer service window.
+  lastInboundAt   DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  workspace       Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  booking         Booking?      @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  messages        ChatMessage[]
+
+  @@unique([workspaceId, waNumber])
+  @@index([workspaceId, needsHumanReply, updatedAt])
+  @@index([bookingId])
+}
+
+model ChatMessage {
+  id                 String          @id @default(cuid())
+  threadId           String
+  direction          ChatDirection
+  body               String
+  /// Provider message ID. Unique when present for inbound webhook dedupe.
+  providerMessageId  String?         @unique
+  matchedStage       ChatMatchStage?
+  matchedIntent      String?
+  matchedRuleId      String?
+  retrievalScore     Float?
+  /// IDs of KnowledgeSource entries used to produce this reply.
+  knowledgeSourceIds String[]        @default([])
+  isSandbox          Boolean         @default(false)
+  createdAt          DateTime        @default(now())
+
+  thread             ChatThread      @relation(fields: [threadId], references: [id], onDelete: Cascade)
+
+  @@index([threadId, createdAt])
+}
