@@ -7,6 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "test": "node --import tsx --test tests/*.test.ts",
     "db:check": "tsx scripts/db-check.ts",
     "db:migrate": "tsx scripts/db-check.ts && prisma migrate dev",
     "db:seed": "tsx scripts/db-check.ts && tsx scripts/seed.ts"
